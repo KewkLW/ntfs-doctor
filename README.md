@@ -6,7 +6,7 @@ Windows checks a dirty NTFS drive at boot and carries on. Linux refuses to mount
 ntfs3(nvme0n1p2): volume is dirty and "force" flag is not set!
 ```
 
-ntfs-doctor fills that gap. It repairs the one fault that is known to be safe, a stale "in use" flag left by an unclean unmount. For anything else it changes nothing, mounts drives from `/etc/fstab` read-only and says so in the journal, or through a notification command you choose.
+ntfs-doctor fills that gap. It repairs the one fault that is known to be safe, a stale "in use" flag left by an unclean unmount. For anything else it changes nothing, mounts drives from `/etc/fstab` read-only and write protected, and says so in the journal, or through a notification command you choose.
 
 **Status: early (0.1). Keep backups.** It has been tested on disk images and a small number of real drives.
 
@@ -14,7 +14,7 @@ ntfs-doctor fills that gap. It repairs the one fault that is known to be safe, a
 
 1. Reads the drive's system records directly. A clean drive takes milliseconds and is left alone.
 2. If the drive is marked in use, checks that its Windows journal has no unfinished changes, and that no Windows installation on this machine is hibernated.
-3. Makes the drive read-only at block level and rehearses the repair on a copy-on-write overlay.
+3. Claims the drive, so that nothing else can mount it, and rehearses the repair on a copy-on-write overlay.
 4. Runs a full read-only `ntfsck` scan on the repaired overlay. Any other fault stops here.
 5. Saves the original bytes, clears the flag on the real drive, scans it in full again and mounts it.
 
@@ -24,6 +24,8 @@ It starts from a timer about 20 seconds after boot, so it never holds up boot. A
 
 At shutdown it also records whether each drive unmounted, and which programs were holding it open if not. That is how you find the cause instead of repairing the same drive every week.
 
+A read-only mount alone does not protect a damaged drive: the `ntfs3` driver can still write to it, and setting the drive read-only with `blockdev --setro` does not stop that. So whenever ntfs-doctor mounts a drive itself, to look for a hibernated Windows or because it refused to repair it, it goes through a read-only loop device, which rejects every write. If that is not possible, it does not mount the drive. A drive that it leaves mounted is also set read-only with `blockdev`, so that nothing mounts it read-write by accident; the message says how to lift that. Do not mount such a drive a second time by hand: that would bypass the loop device.
+
 ## What it does not do
 
 It is not a `chkdsk` replacement. It never fixes damaged files, folders or indexes. Use Windows `chkdsk` for those. Windows can also set the same flag when it finds damage, so a full clean scan is strong evidence that the flag is stale, not proof. It also cannot restore writes that were lost when the drive was cut off.
@@ -32,7 +34,7 @@ If a BitLocker partition is present, hibernation cannot be checked, so it will n
 
 ## Install
 
-Needs systemd, a kernel with `ntfs3`, the `nbd` module, Python 3.9 or newer, `qemu-img` and `qemu-nbd`, plus curl, gcc, make, autoconf, automake, libtool and pkg-config for the build.
+Needs systemd, a kernel with `ntfs3`, the `nbd` and `loop` modules, Python 3.9 or newer, `qemu-img` and `qemu-nbd`, plus curl, gcc, make, autoconf, automake, libtool and pkg-config for the build.
 
 ```bash
 git clone https://github.com/KewkLW/ntfs-doctor && cd ntfs-doctor

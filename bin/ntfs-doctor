@@ -4,7 +4,7 @@
 import argparse, configparser, contextlib, errno, fcntl, hashlib, json, os, re, signal, stat, struct, subprocess, sys, tempfile, time
 from pathlib import Path
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 CONF = Path(os.environ.get("NTFS_DOCTOR_CONF", "/etc/ntfs-doctor.conf"))
 STATE = Path(os.environ.get("NTFS_DOCTOR_STATE", "/var/lib/ntfs-doctor"))
 CHECKER = os.environ.get("NTFS_DOCTOR_CHECKER", "/usr/local/lib/ntfs-doctor/ntfsck")
@@ -253,16 +253,53 @@ def fstab(path=FSTAB):
 
 def mounted(dev, whole=False):
     """Mount points of dev. With whole=True only those showing the root of the volume, not bind mounts."""
-    p = run("findmnt", "-J", "-o", "TARGET,FSROOT", "-S", os.path.realpath(dev), check=False)
-    if p.returncode or not p.stdout.strip():
-        return []
-    found, todo = [], json.loads(p.stdout)["filesystems"]
+    dev, found, todo = os.path.realpath(dev), [], []
+    for d in [dev, *run("losetup", "-nO", "NAME", "-j", dev, check=False).stdout.split()]:  # see mount_guarded()
+        p = run("findmnt", "-J", "-o", "TARGET,FSROOT", "-S", d, check=False)
+        if p.returncode == 0 and p.stdout.strip():
+            todo += json.loads(p.stdout)["filesystems"]
     while todo:
         m = todo.pop(0)
         todo += m.get("children", [])
         if not whole or m["fsroot"] == "/":
             found.append(m["target"])
     return found
+
+
+def mount_guarded(dev, target, *options, lasting=False):
+    """Mount dev read-only so that the mount cannot write to it. Raises Stop if that is not possible.
+
+    The mount option "ro" is not enough: ntfs3 can still write to a damaged volume. Nor is "blockdev --setro",
+    because the kernel only logs a warning for such a write. A read-only loop device in between rejects it.
+    For a lasting mount, dev itself is set read-only as well, so that nobody mounts it read-write meanwhile.
+    Returns whether that was done here; False means dev already was read-only.
+    """
+    # The loop device has the real drive's label and UUID. Keep it out of /dev/disk and file managers.
+    rule, loop, locked, done = Path("/run/udev/rules.d/59-ntfs-doctor-loop.rules"), None, False, False
+    held = claim(dev)  # refuses if dev, or for a whole disk any partition on it, is mounted anywhere
+    try:
+        if lasting and run("blockdev", "--getro", dev).stdout.strip() == "0":
+            locked = True
+            run("blockdev", "--setro", dev)
+        rule.parent.mkdir(parents=True, exist_ok=True)
+        rule.write_text('KERNEL=="loop*", ATTR{ro}=="1", ATTR{loop/backing_file}=="/dev/*", '
+                        'ENV{UDEV_DISABLE_PERSISTENT_STORAGE_RULES_FLAG}="1", ENV{UDISKS_IGNORE}="1"\n')
+        run("udevadm", "control", "--reload")
+        with uninterrupted():
+            loop = run("losetup", "--read-only", "--find", "--show", dev).stdout.strip()
+        if run("blockdev", "--getro", loop).stdout.strip() != "1":
+            raise Stop(f"{loop} is not read-only")
+        if all(run("mount", "-t", "ntfs3", "-o", o, loop, target, check=False).returncode for o in options):
+            raise Stop("ntfs3 cannot mount it")
+        done = True
+        return locked
+    finally:
+        with uninterrupted():
+            if loop:  # while it is mounted, this only marks it to go away with the unmount
+                run("losetup", "--detach", loop, check=False)
+            if locked and not done:
+                run("blockdev", "--setrw", dev, check=False)
+            os.close(held)
 
 
 def windows_hibernated():
@@ -283,8 +320,11 @@ def windows_hibernated():
         at = mounted(dev, whole=True)
         tmp = None if at else tempfile.mkdtemp(prefix="ntfs-doctor-")
         try:
-            if tmp and run("mount", "-t", "ntfs3", "-o", "ro,nosuid,nodev,noexec", dev, tmp, check=False).returncode:
-                return f"{dev} could not be opened to check for Windows hibernation"
+            if tmp:
+                try:
+                    mount_guarded(dev, tmp, "ro,nosuid,nodev,noexec")
+                except (Stop, OSError) as e:
+                    return f"{dev} could not be opened write protected to check for Windows hibernation: {e}"
             try:
                 fd = os.open(Path(at[0] if at else tmp, "hiberfil.sys"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             except FileNotFoundError:
@@ -300,11 +340,12 @@ def windows_hibernated():
             return f"hiberfil.sys on {dev} is unreadable: {e}"
         finally:
             if tmp:  # rmdir only: never delete recursively below something that was a mount point
-                run("umount", tmp, check=False)
-                try:
-                    os.rmdir(tmp)
-                except OSError:
-                    say(f"left {tmp} behind; it could not be unmounted")
+                with uninterrupted():
+                    run("umount", tmp, check=False)
+                    try:
+                        os.rmdir(tmp)
+                    except OSError:
+                        say(f"left {tmp} behind; it could not be unmounted")
     return ""
 
 
@@ -510,9 +551,16 @@ def treat(dev, may_repair=True):
 
 
 def mount_ro(v):
+    """Mount a refused drive read-only and keep it write protected. Returns what to tell the user."""
+    dev = os.path.realpath(v["dev"])
     opts = ",".join([o for o in v["opts"].split(",") if o not in ("rw", "nofail", "force") and not o.startswith("x-")] + ["ro"])
-    return any(run("mount", "-t", "ntfs3", "-o", o, os.path.realpath(v["dev"]), v["target"], check=False).returncode == 0
-               for o in (opts, "ro"))  # plain ro in case the options belong to another driver
+    try:  # plain ro in case the options belong to another driver
+        locked = mount_guarded(dev, v["target"], opts, "ro", lasting=True)
+    except (Stop, OSError) as e:
+        return f"It is not mounted, because that was not possible with write protection: {e}. "
+    return "It is mounted read-only and the drive is write protected. " + (
+        f'To lift that after fixing the drive, restart, or run: sudo umount "{v["target"]}" && sudo blockdev --setrw {dev}. '
+        if locked else "")
 
 
 def boot():
@@ -544,11 +592,10 @@ def boot():
                 bad += not ok
             else:
                 bad += 1
-                ro = bool(v["target"]) and mount_ro(v)
+                how = mount_ro(v) if v["target"] else "It is not mounted. "
                 notify("Drive needs attention", f"{name}: {why}. "
                        + (f"The original bytes are saved in {work}. " if state == FAILED else "Nothing was written to it. ")
-                       + ("It is mounted read-only. " if ro else "It is not mounted. ")
-                       + "For real damage, Windows chkdsk is the safer tool." + log)
+                       + how + "For real damage, Windows chkdsk is the safer tool." + log)
     return 1 if bad else 0
 
 
