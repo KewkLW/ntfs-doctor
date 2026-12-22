@@ -1,0 +1,643 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""ntfs-doctor: check NTFS drives that Linux refuses to mount, and repair only what is known to be safe."""
+import argparse, configparser, contextlib, errno, fcntl, hashlib, json, os, re, signal, stat, struct, subprocess, sys, tempfile, time
+from pathlib import Path
+
+VERSION = "0.1.0"
+CONF = Path(os.environ.get("NTFS_DOCTOR_CONF", "/etc/ntfs-doctor.conf"))
+STATE = Path(os.environ.get("NTFS_DOCTOR_STATE", "/var/lib/ntfs-doctor"))
+CHECKER = os.environ.get("NTFS_DOCTOR_CHECKER", "/usr/local/lib/ntfs-doctor/ntfsck")
+FSTAB = os.environ.get("NTFS_DOCTOR_FSTAB", "/etc/fstab")
+DIRTY = 0x0001
+CLEAN, UNCLEAN, REVIEW, REPAIRED, FAILED = "clean", "unclean-unmount", "review", "repaired", "repair-failed"
+
+
+class Stop(Exception):
+    """A safety check failed. Nothing further may be written."""
+
+
+class Damage(Exception):
+    """The volume has more wrong with it than a stale in-use flag."""
+
+
+class Interrupted(BaseException):
+    """SIGTERM, SIGHUP or Ctrl+C. Raised so that every cleanup step still runs."""
+
+
+SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+
+
+def interrupt(num, _frame):
+    for s in SIGNALS:
+        signal.signal(s, signal.SIG_IGN)  # let the cleanup finish
+    raise Interrupted(signal.Signals(num).name)
+
+
+@contextlib.contextmanager
+def uninterrupted():
+    """Hold signals back until the block is done. Children inherit the mask, so they are not cut short either."""
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)
+
+
+def say(msg):
+    print(msg, flush=True)
+
+
+def run(*cmd, check=True, **kw):
+    p = subprocess.run([str(c) for c in cmd], text=True, errors="replace", stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **kw)
+    if check and p.returncode:
+        raise Stop(f"{cmd[0]} failed ({p.returncode}): {p.stdout.strip()[-400:]}")
+    return p
+
+
+# ---------- reading the volume directly ----------
+
+def fixup(raw, magic=b"FILE"):
+    """Undo NTFS update-sequence protection. Raises ValueError on a torn or foreign record."""
+    rec = bytearray(raw)
+    if rec[:4] != magic:
+        raise ValueError(f"record has no {magic.decode()} signature")
+    off, count = struct.unpack_from("<HH", rec, 4)
+    if count != len(rec) // 512 + 1 or off + 2 * count > len(rec):
+        raise ValueError("bad update sequence array")
+    usn = rec[off:off + 2]
+    for i in range(1, count):
+        end = i * 512
+        if rec[end - 2:end] != usn:
+            raise ValueError("torn record")
+        rec[end - 2:end] = rec[off + 2 * i:off + 2 * i + 2]
+    rec[off:off + 2 * count] = bytes(2 * count)  # the sequence itself may differ between copies
+    return rec
+
+
+def volume_flags_offset(rec):
+    pos = struct.unpack_from("<H", rec, 20)[0]
+    while pos + 24 <= len(rec):
+        kind, length = struct.unpack_from("<II", rec, pos)
+        if kind == 0xFFFFFFFF or length < 24 or pos + length > len(rec):
+            break
+        if kind == 0x70:  # $VOLUME_INFORMATION, always resident
+            at = pos + struct.unpack_from("<H", rec, pos + 20)[0] + 10
+            if at + 2 <= pos + length:
+                return at
+        pos += length
+    raise ValueError("$VOLUME_INFORMATION not found")
+
+
+def geometry(boot):
+    if boot[3:11] != b"NTFS    ":
+        raise ValueError("not an NTFS boot sector")
+    bps, spc = struct.unpack_from("<HB", boot, 11)
+    if spc > 128:
+        spc = 1 << (256 - spc)
+    mft, mirr = struct.unpack_from("<QQ", boot, 48)
+    size = struct.unpack_from("<b", boot, 64)[0]
+    cluster = bps * spc
+    size = size * cluster if size > 0 else 1 << -size
+    if bps not in (512, 1024, 2048, 4096) or not cluster or size not in (1024, 2048, 4096) or not mft or not mirr or mft == mirr:
+        raise ValueError("implausible NTFS geometry")
+    return mft * cluster, mirr * cluster, size
+
+
+def probe(dev):
+    """Classify a volume from its boot sector and first MFT records. Never writes."""
+    try:
+        with open(dev, "rb") as f:
+            *tables, size = geometry(f.read(512))
+            copies = []
+            for start in tables:
+                f.seek(start)
+                raw = f.read(4 * size)
+                copies.append([fixup(raw[i * size:(i + 1) * size]) for i in range(4)])
+        at = volume_flags_offset(copies[0][3])
+        if volume_flags_offset(copies[1][3]) != at:
+            raise ValueError("$Volume records disagree")
+    except (ValueError, struct.error, OSError) as e:
+        return {"state": REVIEW, "why": f"system records unreadable: {e}"}
+    flags = [struct.unpack_from("<H", c[3], at)[0] for c in copies]
+    for c in copies:
+        struct.pack_into("<H", c[3], at, 0)
+    names = ("$MFT", "$MFTMirr", "$LogFile", "$Volume")
+    differ = [n for n, a, b in zip(names, *copies) if a != b]
+    out = {"flags": flags, "log": copies[0][2], "records": [t + 3 * size for t in tables], "size": size}
+    if differ:
+        return {**out, "state": REVIEW, "why": "backup file table differs in " + ", ".join(differ)}
+    if (flags[0] | flags[1]) & ~DIRTY:
+        return {**out, "state": REVIEW, "why": f"unusual volume flags {flags[0]:#06x}/{flags[1]:#06x}"}
+    if (flags[0] | flags[1]) & DIRTY:
+        return {**out, "state": UNCLEAN, "why": "volume was not unmounted cleanly"}
+    return {**out, "state": CLEAN, "why": "volume is clean"}
+
+
+def pending_log(dev, rec):
+    """Return why the Windows journal may hold unfinished changes, or an empty string.
+
+    ntfsck -n does not check this. Clearing the flag over a pending journal would let the next mount
+    replay changes that were never scanned.
+    """
+    with open(dev, "rb") as f:
+        bps, spc = struct.unpack_from("<HB", f.read(512), 11)
+        cluster = bps * (spc if spc <= 128 else 1 << (256 - spc))
+        pos, data = struct.unpack_from("<H", rec, 20)[0], b""
+        while pos + 24 <= len(rec):
+            kind, length = struct.unpack_from("<II", rec, pos)
+            if kind == 0xFFFFFFFF or length < 24 or pos + length > len(rec):
+                raise ValueError("$LogFile has no data")
+            if kind == 0x80 and rec[pos + 8] and not rec[pos + 9]:
+                break
+            pos += length
+        else:
+            raise ValueError("$LogFile has no data")
+        at, end, lcn = pos + struct.unpack_from("<H", rec, pos + 32)[0], pos + length, 0
+        while at < end and rec[at] and len(data) < 131072:  # two restart pages of at most 64 KiB
+            n, o = rec[at] & 15, rec[at] >> 4
+            if not n or not o or at + 1 + n + o > end:
+                raise ValueError("$LogFile has a bad run list")
+            count = int.from_bytes(rec[at + 1:at + 1 + n], "little")
+            lcn += int.from_bytes(rec[at + 1 + n:at + 1 + n + o], "little", signed=True)
+            f.seek(lcn * cluster)
+            data += f.read(min(count * cluster, 131072 - len(data)))
+            at += 1 + n + o
+    if len(data) < 8192:
+        raise ValueError("$LogFile is too short")
+    if data[:8192] == b"\xff" * 8192:
+        return ""  # emptied, as ntfs3 and mkntfs leave it
+    newest = None
+    for start in (0, struct.unpack_from("<I", data, 16)[0] if data[:4] == b"RSTR" else 4096):
+        size = struct.unpack_from("<I", data, start + 16)[0] if data[start:start + 4] == b"RSTR" else 0
+        if size not in (4096, 8192, 16384, 32768, 65536):
+            continue
+        try:
+            page = fixup(data[start:start + size], b"RSTR")
+        except (ValueError, struct.error):
+            continue
+        if struct.unpack_from("<h", page, 28)[0] >= 2:
+            return ("Windows may hold cached changes for this drive (fast startup journal); "
+                    "connect it to that Windows and eject it safely")
+        area = struct.unpack_from("<H", page, 24)[0]
+        if area + 16 > size:
+            continue
+        lsn, _, _, in_use, flags = struct.unpack_from("<QHHHH", page, area)
+        if newest is None or lsn > newest[0]:
+            newest = (lsn, in_use == 0xFFFF or bool(flags & 2))
+    if newest and newest[1]:
+        return ""
+    return "the Windows journal has unfinished changes; connect the drive to Windows once and eject it safely"
+
+
+def cleared(raw):
+    """Return the raw $Volume record with only the in-use flag cleared and a fresh update sequence."""
+    off, count = struct.unpack_from("<HH", raw, 4)
+    usn = struct.unpack_from("<H", raw, off)[0] % 0xFFFE + 1  # never 0 or 0xFFFF
+    rec = fixup(raw)
+    at = volume_flags_offset(rec)
+    struct.pack_into("<H", rec, at, struct.unpack_from("<H", rec, at)[0] & ~DIRTY)
+    struct.pack_into("<H", rec, off, usn)
+    for i in range(1, count):
+        end = i * 512
+        rec[off + 2 * i:off + 2 * i + 2] = rec[end - 2:end]
+        struct.pack_into("<H", rec, end - 2, usn)
+    return bytes(rec)
+
+
+# ---------- environment ----------
+
+def config():
+    c = configparser.ConfigParser(interpolation=None)
+    try:
+        c.read(CONF)
+    except (configparser.Error, UnicodeDecodeError) as e:
+        say(f"{CONF} is not valid, so nothing will be repaired: {e}")
+        return {"notify": "", "repair": "never", "devices": []}
+    s = c["ntfs-doctor"] if c.has_section("ntfs-doctor") else {}
+    return {"notify": s.get("notify", ""), "repair": s.get("repair", "unclean-unmount"),
+            "devices": s.get("devices", "").split()}
+
+
+def notify(title, body):
+    say(f"{title}: {body}")
+    cmd = config()["notify"]
+    if cmd:
+        try:
+            subprocess.run([cmd, title, body], timeout=30, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            say(f"notify command failed: {e}")
+
+
+def unescape(s):
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), s)
+
+
+def fstab(path=FSTAB):
+    """NTFS volumes that should be mounted at boot."""
+    vols = []
+    for line in Path(path).read_text().splitlines():
+        p = line.split()
+        if len(p) < 4 or p[0].startswith("#") or p[2] not in ("ntfs3", "ntfs", "ntfs-3g"):
+            continue
+        if "noauto" in p[3].split(","):
+            continue
+        spec = unescape(p[0]).replace('"', "")
+        dev = spec
+        if spec.split("=")[0] in ("LABEL", "UUID", "PARTUUID", "PARTLABEL"):
+            found = run("findfs", spec, check=False)
+            dev = found.stdout.strip() if found.returncode == 0 else ""  # not connected
+        vols.append({"dev": dev, "target": unescape(p[1]), "type": p[2], "opts": p[3]})
+    return vols
+
+
+def mounted(dev, whole=False):
+    """Mount points of dev. With whole=True only those showing the root of the volume, not bind mounts."""
+    p = run("findmnt", "-J", "-o", "TARGET,FSROOT", "-S", os.path.realpath(dev), check=False)
+    if p.returncode or not p.stdout.strip():
+        return []
+    found, todo = [], json.loads(p.stdout)["filesystems"]
+    while todo:
+        m = todo.pop(0)
+        todo += m.get("children", [])
+        if not whole or m["fsroot"] == "/":
+            found.append(m["target"])
+    return found
+
+
+def windows_hibernated():
+    """Return a reason not to write if any Windows on this machine is hibernated or cannot be checked."""
+    parts = json.loads(run("lsblk", "-Jpo", "NAME,FSTYPE").stdout)["blockdevices"]
+    todo = []
+    while parts:
+        d = parts.pop()
+        size = Path("/sys/class/block", os.path.basename(d["name"]), "size")
+        if size.exists() and size.read_text().strip() == "0":
+            continue  # an empty card reader or a disconnected network block device
+        parts += d.get("children", [])
+        if d.get("fstype") == "BitLocker":
+            return f"{d['name']} is BitLocker encrypted, so Windows hibernation cannot be checked"
+        if d.get("fstype") == "ntfs":
+            todo.append(d["name"])
+    for dev in todo:
+        at = mounted(dev, whole=True)
+        tmp = None if at else tempfile.mkdtemp(prefix="ntfs-doctor-")
+        try:
+            if tmp and run("mount", "-t", "ntfs3", "-o", "ro,nosuid,nodev,noexec", dev, tmp, check=False).returncode:
+                return f"{dev} could not be opened to check for Windows hibernation"
+            try:
+                fd = os.open(Path(at[0] if at else tmp, "hiberfil.sys"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except FileNotFoundError:
+                continue
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    return f"hiberfil.sys on {dev} is not a regular file"
+                if os.read(fd, 4).lower() == b"hibr":
+                    return f"Windows on {dev} is hibernated; start Windows and shut it down fully"
+            finally:
+                os.close(fd)
+        except OSError as e:
+            return f"hiberfil.sys on {dev} is unreadable: {e}"
+        finally:
+            if tmp:  # rmdir only: never delete recursively below something that was a mount point
+                run("umount", tmp, check=False)
+                try:
+                    os.rmdir(tmp)
+                except OSError:
+                    say(f"left {tmp} behind; it could not be unmounted")
+    return ""
+
+
+# ---------- checking and repairing ----------
+
+CLEAN_SCAN = [
+    "Parse #1: Scan mft entries in volume...",
+    "Parse #2: Check system files...",
+    "Parse #3: Replay logfile...",
+    "Parse #4: Check index entries in volume...",
+    "Parse #5: Scan orphaned MFTs candidiates...",
+    "Parse #6: Check orphaned mft...",
+    "Clean, No errors found or left (errors:0, fixed:0)",
+]
+
+
+def judge(rc, text):
+    """Return an empty string for a clean scan, otherwise what is wrong.
+
+    ntfsck 1.0.0 can print "Index block signature is corrupted" and still end with "Clean, No errors" and
+    exit 0, so its verdict is not enough: every line has to be one that a clean volume produces.
+    """
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    if rc == 0 and lines == CLEAN_SCAN:
+        return ""
+    odd = list(dict.fromkeys(l for l in lines if l not in CLEAN_SCAN))
+    return "; ".join(odd[:3])[:400] + (f" and {len(odd) - 3} more" if len(odd) > 3 else "") if odd else f"incomplete scan, exit {rc}"
+
+
+def scan(dev, log):
+    """Full read-only consistency scan. Returns an empty string or what it found."""
+    p = run(CHECKER, "-n", "-q", dev, check=False)
+    Path(log).write_text(p.stdout)
+    return judge(p.returncode, p.stdout)
+
+
+def write_records(dev, regions):
+    fd = os.open(dev, os.O_RDWR)
+    try:
+        for offset, data in regions:
+            if os.pwrite(fd, data, offset) != len(data):
+                raise Stop(f"short write to {dev}")
+            os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def claim(dev):
+    """Take the kernel's exclusive claim, so nothing in any namespace can mount dev while it is held."""
+    try:
+        return os.open(dev, os.O_RDONLY | os.O_EXCL)
+    except OSError as e:
+        if e.errno == errno.EBUSY:
+            raise Stop(f"{dev} is in use, possibly mounted in a container") from e
+        raise
+
+
+def read_records(dev, r):
+    with open(dev, "rb") as f:
+        return [(o, os.pread(f.fileno(), r["size"], o)) for o in r["records"]]
+
+
+def free_nbd():
+    run("modprobe", "nbd", "max_part=0")
+    for n in range(16):
+        s = Path(f"/sys/class/block/nbd{n}")
+        if s.exists() and (s / "size").read_text().strip() == "0" and not (s / "pid").exists():
+            return f"/dev/nbd{n}"
+    raise Stop("no free nbd device for the rehearsal")
+
+
+def rehearse(dev, fix, work):
+    """Apply the fix to a copy-on-write overlay and scan the result in full.
+
+    The scan has to come after the fix: while the two file table copies disagree, ntfsck -n
+    skips deeper checks and can miss real damage.
+    """
+    overlay, nbd = work / "rehearsal.qcow2", free_nbd()
+    # The overlay has the real drive's label and UUID. Keep it out of /dev/disk and file managers, and claim it,
+    # so nobody can save files to a copy that is about to be thrown away.
+    rule, held = Path("/run/udev/rules.d/59-ntfs-doctor.rules"), None
+    attached = False  # another program may take the device first; never disconnect theirs
+    try:
+        rule.parent.mkdir(parents=True, exist_ok=True)
+        rule.write_text(f'KERNEL=="{nbd[5:]}", ENV{{UDEV_DISABLE_PERSISTENT_STORAGE_RULES_FLAG}}="1", ENV{{UDISKS_IGNORE}}="1"\n')
+        run("udevadm", "control", "--reload")
+        run("qemu-img", "create", "-q", "-f", "qcow2", "-b", dev, "-F", "raw", overlay)
+        with uninterrupted():
+            run("qemu-nbd", "-c", nbd, "-f", "qcow2", overlay)
+            attached = True
+            size = Path(f"/sys/class/block/{nbd[5:]}/size")
+            for _ in range(50):
+                if size.read_text().strip() != "0":
+                    break
+                time.sleep(0.1)
+            else:
+                raise Stop("the rehearsal device did not appear")
+            held = claim(nbd)
+        write_records(nbd, fix)
+        if (r := probe(nbd))["state"] != CLEAN:
+            raise Damage(f"clearing the in-use flag was not enough: {r['why']}")
+        if found := scan(nbd, work / "scan.log"):
+            raise Damage("the full scan found more than a stale in-use flag: " + found)
+    finally:
+        with uninterrupted():
+            if held is not None:
+                os.close(held)
+            if attached:
+                run("qemu-nbd", "-d", nbd, check=False)
+                for _ in range(50):
+                    if Path(f"/sys/class/block/{nbd[5:]}/size").read_text().strip() == "0":
+                        break
+                    time.sleep(0.1)
+                run("udevadm", "settle", "--timeout=10", check=False)
+            overlay.unlink(missing_ok=True)
+            rule.unlink(missing_ok=True)
+            run("udevadm", "control", "--reload", check=False)
+
+
+def save_undo(dev, before, work):
+    undo = []
+    for offset, data in before:
+        name = f"original-{offset}.bin"
+        with open(work / name, "xb") as out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        undo.append({"file": name, "offset": offset, "length": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+    (work / "undo.json").write_text(json.dumps({"device": dev, "identity": json.loads(
+        run("lsblk", "-dbJo", "UUID,PARTUUID,SIZE", dev).stdout)["blockdevices"][0], "regions": undo}, indent=1))
+    os.sync()
+
+
+def new_work(dev):
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix=time.strftime("%Y%m%d-%H%M%S-") + os.path.basename(dev) + "-", dir=STATE))
+
+
+def lock():
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    f = open(STATE / "lock", "w")
+    fcntl.flock(f, fcntl.LOCK_EX)
+    return f
+
+
+def treat(dev, may_repair=True):
+    """Check one unmounted volume and repair it when that is known to be safe. Returns (state, reason, folder)."""
+    dev = os.path.realpath(dev)
+    if at := mounted(dev):
+        raise Stop(f"{dev} is mounted at {at[0]}")
+    r = probe(dev)
+    if r["state"] != UNCLEAN:
+        return r["state"], r["why"], None
+    try:
+        if why := pending_log(dev, r["log"]):
+            return REVIEW, why, None
+    except (ValueError, struct.error) as e:
+        return REVIEW, f"the Windows journal is unreadable: {e}", None
+    if may_repair and (why := windows_hibernated()):
+        return REVIEW, why, None
+    if run("blockdev", "--getro", dev).stdout.strip() == "1":
+        if may_repair:
+            return REVIEW, "the drive is write protected", None
+        restore = "--setro"
+    else:
+        restore = "--setrw"
+    work, held = new_work(dev), claim(dev)
+    try:
+        run("blockdev", "--setro", dev)
+        before = read_records(dev, r)
+        fix = [(o, cleared(before[0][1])) for o, _ in before]  # both copies become the primary record, flag cleared
+        say(f"{dev}: {r['why']}; rehearsing on an overlay and scanning it in full")
+        try:
+            rehearse(dev, fix, work)
+        except Damage as e:
+            return REVIEW, str(e), work
+        if not may_repair:
+            return UNCLEAN, r["why"] + "; no other damage found", work
+        if read_records(dev, r) != before:
+            raise Stop("the drive changed during the rehearsal")
+        save_undo(dev, before, work)
+        say(f"{dev}: clearing the stale in-use flag")
+        with uninterrupted():  # never stop between the two writes
+            try:
+                run("blockdev", "--setrw", dev)
+                write_records(dev, fix)
+            except (Stop, OSError) as e:
+                return FAILED, f"writing failed: {e}", work
+            finally:
+                run("blockdev", "--setro", dev, check=False)
+        try:
+            if (after := probe(dev))["state"] != CLEAN:
+                return FAILED, f"the repair did not hold: {after['why']}", work
+            if found := scan(dev, work / "after.log"):
+                return FAILED, "the drive reports errors after the repair: " + found, work
+        except Exception as e:  # the drive has been written to, so this must never be reported as untouched
+            return FAILED, f"the repair could not be verified: {type(e).__name__}: {e}", work
+        return REPAIRED, "the stale in-use flag was cleared and a full rescan found no errors", work
+    finally:
+        with uninterrupted():
+            run("blockdev", restore, dev, check=False)
+            os.close(held)
+
+
+def mount_ro(v):
+    opts = ",".join([o for o in v["opts"].split(",") if o not in ("rw", "nofail", "force") and not o.startswith("x-")] + ["ro"])
+    return any(run("mount", "-t", "ntfs3", "-o", o, os.path.realpath(v["dev"]), v["target"], check=False).returncode == 0
+               for o in (opts, "ro"))  # plain ro in case the options belong to another driver
+
+
+def boot():
+    """Handle every NTFS volume from fstab that did not mount."""
+    conf, bad = config(), 0
+    vols = fstab()
+    vols += [{"dev": d, "target": None} for d in conf["devices"]]
+    with lock():
+        for v in vols:
+            if not os.path.exists(v["dev"]) or mounted(v["dev"]):
+                continue
+            name = v["target"] or v["dev"]
+            work = None
+            try:
+                state, why, work = treat(v["dev"], conf["repair"] == "unclean-unmount")
+            except Interrupted:
+                raise
+            except Exception as e:  # one bad drive must not keep the others from being handled
+                state, why = REVIEW, f"{type(e).__name__}: {e}"
+            log = f" Details: {work}" if work else ""
+            if state in (CLEAN, REPAIRED):
+                ok = True
+                if v["target"]:
+                    unit = run("systemd-escape", "-p", "--suffix=mount", v["target"]).stdout.strip()
+                    run("systemctl", "reset-failed", unit, check=False)
+                    ok = run("systemctl", "start", unit, check=False).returncode == 0
+                if state == REPAIRED or not ok:
+                    notify("Drive repaired" if ok else "Drive did not mount", f"{name}: {why}.{log}")
+                bad += not ok
+            else:
+                bad += 1
+                ro = bool(v["target"]) and mount_ro(v)
+                notify("Drive needs attention", f"{name}: {why}. "
+                       + (f"The original bytes are saved in {work}. " if state == FAILED else "Nothing was written to it. ")
+                       + ("It is mounted read-only. " if ro else "It is not mounted. ")
+                       + "For real damage, Windows chkdsk is the safer tool." + log)
+    return 1 if bad else 0
+
+
+# ---------- finding out why it happened ----------
+
+def holders(target):
+    """Processes with open files, a working directory or mapped files below target."""
+    hit, base = {}, target.rstrip("/") + "/"
+    inside = lambda p: (p + "/").startswith(base)
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            links = [f"/proc/{pid}/{x}" for x in ("cwd", "root", "exe")]
+            links += [f"/proc/{pid}/fd/{n}" for n in os.listdir(f"/proc/{pid}/fd")]
+            for l in links:
+                try:
+                    if inside(os.readlink(l)):
+                        hit[pid] = Path(f"/proc/{pid}/comm").read_text().strip()
+                        break
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    return hit
+
+
+def record_stop():
+    """Runs at shutdown, after systemd has tried to unmount the drives."""
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with open(STATE / "unmounts.jsonl", "a") as log:
+        for v in fstab():
+            if not os.path.exists(v["dev"]):
+                continue
+            still = mounted(v["dev"])
+            row = {"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "target": v["target"], "unmounted": not still,
+                   "state": "in use" if still else probe(v["dev"])["state"]}
+            if still:
+                row["held_by"] = holders(v["target"])
+            log.write(json.dumps(row) + "\n")
+        log.flush()
+        os.fsync(log.fileno())
+
+
+def setup():
+    """Order the services around this machine's NTFS mounts."""
+    units = [run("systemd-escape", "-p", "--suffix=mount", v["target"]).stdout.strip() for v in fstab()]
+    for svc, word in (("ntfs-doctor.service", "After"), ("ntfs-doctor-record.service", "Before")):
+        d = Path("/etc/systemd/system") / (svc + ".d")
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "mounts.conf").write_text("# Written by: ntfs-doctor setup\n[Unit]\n" + "".join(f"{word}={u}\n" for u in units))
+    run("systemctl", "daemon-reload")
+    say("Watching: " + (", ".join(units) or "no NTFS mounts found in /etc/fstab"))
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="ntfs-doctor", description=__doc__)
+    ap.add_argument("--version", action="version", version=VERSION)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("status", help="quick look at the NTFS drives in fstab (reads only)")
+    for n, h in (("check", "full scan without writing"), ("repair", "scan, rehearse, then repair if it is known to be safe")):
+        sub.add_parser(n, help=h).add_argument("device")
+    sub.add_parser("boot", help="used by ntfs-doctor.service")
+    sub.add_parser("record-stop", help="used by ntfs-doctor-record.service")
+    sub.add_parser("setup", help="order the services around the mounts in fstab")
+    a = ap.parse_args()
+    if os.geteuid():
+        sys.exit("ntfs-doctor needs root")
+    for s in SIGNALS:
+        signal.signal(s, interrupt)
+    try:
+        if a.cmd == "status":
+            for v in fstab():
+                there = os.path.exists(v["dev"])
+                at = mounted(v["dev"]) if there else []
+                say(f"{v['target']}: " + ("mounted" if at else probe(v["dev"])["why"] if there else "drive not connected"))
+        elif a.cmd in ("check", "repair"):
+            with lock():
+                state, why, work = treat(a.device, a.cmd == "repair")
+            say(f"{state}: {why}" + (f"\nDetails: {work}" if work else ""))
+            return 0 if state in (CLEAN, REPAIRED) else 1
+        elif a.cmd == "boot":
+            return boot()
+        elif a.cmd == "record-stop":
+            record_stop()
+        else:
+            setup()
+    except (Stop, OSError, Interrupted) as e:
+        sys.exit(f"ntfs-doctor stopped: {e}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

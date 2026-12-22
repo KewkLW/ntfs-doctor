@@ -1,0 +1,11 @@
+[Unit]
+Description=Check NTFS drives shortly after boot
+Documentation=https://github.com/KewkLW/ntfs-doctor
+
+[Timer]
+# A timer, so that neither a scan nor an unplugged drive can hold up boot.
+OnBootSec=20s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

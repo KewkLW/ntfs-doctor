@@ -1,0 +1,18 @@
+[Unit]
+Description=Record whether NTFS drives unmount cleanly at shutdown
+Documentation=https://github.com/KewkLW/ntfs-doctor
+DefaultDependencies=no
+RequiresMountsFor=/var/lib /usr/local
+# "ntfs-doctor setup" adds Before= for this machine's NTFS mounts, so this stops after they unmount.
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/true
+ExecStop=/usr/local/bin/ntfs-doctor record-stop
+TimeoutStopSec=20s
+
+[Install]
+WantedBy=multi-user.target

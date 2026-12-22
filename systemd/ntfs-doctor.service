@@ -1,0 +1,13 @@
+[Unit]
+Description=Check and safely repair NTFS drives that did not mount
+Documentation=https://github.com/KewkLW/ntfs-doctor
+# "ntfs-doctor setup" adds After= for this machine's NTFS mounts.
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ntfs-doctor boot
+KillMode=mixed
+TimeoutStopSec=60s
+Nice=10
+IOSchedulingClass=idle
